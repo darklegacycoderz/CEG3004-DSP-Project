@@ -219,6 +219,14 @@ def preprocess_audio(y, sr):
       - fixed-length padding/truncation (e.g., 5s)
       - pre-emphasis filter
     """
+    from scipy.signal import wiener
+
+    # Mild Wiener filter for noise reduction (helps noisy clips)
+    try:
+        y = wiener(y, mysize=5).astype(np.float32)
+    except:
+        pass
+
     # Pre-emphasis filter to boost high frequencies
     y = np.append(y[0], y[1:] - 0.97 * y[:-1])
 
@@ -234,10 +242,10 @@ def preprocess_audio(y, sr):
     else:
         y = y[:target_len]
 
-    # RMS normalization
-    rms_val = np.sqrt(np.mean(y ** 2))
-    if rms_val > 1e-6:
-        y = y / rms_val
+    # Peak normalization (more robust than RMS for distorted signals)
+    peak = np.max(np.abs(y))
+    if peak > 1e-6:
+        y = y / peak
 
     return y
 
@@ -368,17 +376,17 @@ X_tr, X_va, y_tr, y_va = train_test_split(X, y, test_size=0.2, random_state=42, 
 # 🟨 STUDENT TODO: Change model/hyperparameters
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 
+from sklearn.ensemble import GradientBoostingClassifier
 model = Pipeline([
     ('scaler', StandardScaler()),
-    ('clf', RandomForestClassifier(
-        n_estimators=500,
-        max_depth=None,
-        min_samples_split=3,
-        min_samples_leaf=1,
-        max_features='sqrt',
-        class_weight='balanced',
-        random_state=42,
-        n_jobs=-1
+    ('clf', GradientBoostingClassifier(
+        n_estimators=400,
+        max_depth=5,
+        learning_rate=0.1,
+        min_samples_split=5,
+        min_samples_leaf=2,
+        subsample=0.8,
+        random_state=42
     ))
 ])
 
@@ -410,6 +418,8 @@ from scipy.signal import butter, sosfilt
 def augment_add_noise(y, snr_db=15):
     """Add white Gaussian noise at a given SNR."""
     rms_signal = np.sqrt(np.mean(y ** 2))
+    if rms_signal < 1e-6:
+        return y
     rms_noise = rms_signal / (10 ** (snr_db / 20))
     noise = np.random.normal(0, rms_noise, len(y))
     return (y + noise).astype(np.float32)
@@ -424,31 +434,56 @@ def augment_bandpass(y, sr, low_freq=300, high_freq=4000):
     sos = butter(4, [low, high], btype='band', output='sos')
     return sosfilt(sos, y).astype(np.float32)
 
+def augment_lowpass(y, sr, cutoff=3000):
+    """Apply lowpass filter to simulate bandwidth limitation (like bandlimited test data)."""
+    nyq = sr / 2.0
+    freq = min(cutoff / nyq, 0.99)
+    if freq <= 0.01:
+        return y
+    sos = butter(4, freq, btype='low', output='sos')
+    return sosfilt(sos, y).astype(np.float32)
+
 def augment_gain(y, min_db=-6, max_db=6):
     """Apply random gain in dB."""
     gain_db = np.random.uniform(min_db, max_db)
     return (y * (10 ** (gain_db / 20))).astype(np.float32)
 
+def augment_time_shift(y, sr, max_shift_sec=0.5):
+    """Randomly shift audio in time."""
+    shift = int(np.random.uniform(-max_shift_sec, max_shift_sec) * sr)
+    return np.roll(y, shift).astype(np.float32)
+
 def extract_features_augmented(wav_path, sr=16000):
-    """Extract features from an augmented version of the waveform."""
+    """Extract features from an augmented version of the waveform.
+    Applies 1-2 random augmentations to simulate realistic distortions."""
     y, sr = load_audio(wav_path, sr=sr)
-    # Randomly pick one augmentation
-    aug_choice = np.random.randint(0, 3)
+
+    # Always apply one primary augmentation
+    aug_choice = np.random.randint(0, 5)
     if aug_choice == 0:
-        y = augment_add_noise(y, snr_db=np.random.uniform(10, 25))
+        y = augment_add_noise(y, snr_db=np.random.uniform(5, 25))
     elif aug_choice == 1:
         low = np.random.randint(100, 500)
-        high = np.random.randint(3000, 6000)
+        high = np.random.randint(3000, 7000)
         y = augment_bandpass(y, sr, low_freq=low, high_freq=high)
-    else:
+    elif aug_choice == 2:
+        y = augment_lowpass(y, sr, cutoff=np.random.randint(2000, 5000))
+    elif aug_choice == 3:
         y = augment_gain(y)
+    else:
+        y = augment_time_shift(y, sr)
+
+    # 50% chance to also stack noise on top (combined augmentation)
+    if np.random.random() < 0.5:
+        y = augment_add_noise(y, snr_db=np.random.uniform(10, 30))
+
     y = preprocess_audio(y, sr)
     return compute_features_from_waveform(y, sr)
 
-# Generate augmented training samples (2 augmented copies per clip)
+# Generate augmented training samples (5 augmented copies per clip)
 print("Generating augmented training data...")
 X_aug, y_aug = [], []
-NUM_AUG_COPIES = 2
+NUM_AUG_COPIES = 5
 
 for _, r in tqdm(df.iterrows(), total=len(df)):
     clip_id = r['clip_id']
